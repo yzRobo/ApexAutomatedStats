@@ -307,6 +307,13 @@ def _resolve_one_player(name, recs, obs, anchor, res, loss_floor, zc_polls, zc_s
         return
 
     if changed is not None:
+        owner = _late_move_owner(rec0, rec1, recs, start, t0, changed, post, obs,
+                                 pre_ok, loss_floor, zc_polls, zc_seconds)
+        if owner == "hold":
+            return  # the next match may be about to log — decide next sweep
+        if owner == "next":
+            _resolve_flat_then_next(name, rec0, rec1, start, changed, post, res)
+            return
         _resolve_changed(name, rec0, rec1, recs, start, changed, post, res, loss_floor)
         return
 
@@ -314,6 +321,57 @@ def _resolve_one_player(name, recs, obs, anchor, res, loss_floor, zc_polls, zc_s
     # zero-delta candidate (rule 2).
     _resolve_zero(name, rec0, rec1, recs, start, t0, post, pre_ok, res,
                   zc_polls, zc_seconds)
+
+
+def _late_move_owner(rec0, rec1, recs, start, t0, changed, post, obs, pre_ok,
+                     loss_floor, zc_polls, zc_seconds):
+    """Whose result is a move that lands long after rec0 sat flat? Returns
+    ``"hold"`` (wait for the next match to log), ``"next"`` (rec0 was a genuine 0
+    and the move is rec1's own result), or None (resolve as usual).
+
+    Only applies when rec0 would already have zero-confirmed but for the in-game
+    guard: enough flat polls over a full window after its log, with the baseline
+    observed before it ended. Stream PC 2026-11-29: ALS reported yzRobo in a match
+    all night (presence stuck), so a genuine 0 sat pending for 10 minutes; the next
+    game's -32 then posted 17s BEFORE that game was logged, and the sweep — seeing
+    only rec0 pending — gave it to rec0, which cascaded into a blanked pair.
+
+    The stale-in-match case the guard exists for (an instant requeuer frozen for
+    several games, then one collapsed jump) looks identical until the move lands,
+    so the call is made here: a move within EARLY_POST_WINDOW of the NEXT match's
+    log is that match's result. Several matches logged before the move, or a drop
+    beyond a single-game loss, stay with the existing collapse rules (honest blank).
+    """
+    flat = [o for o in post if o["ts"] < changed["ts"]]
+    if not (pre_ok and len(flat) >= zc_polls and flat[-1]["ts"] - t0 >= zc_seconds):
+        return None
+    if changed["rp"] - start < loss_floor:
+        return None
+    if rec1 is None:
+        # The next match's own result often posts 0-35s before it is logged; give
+        # it the window to appear (ledger time, so replays stay deterministic).
+        return "hold" if obs[-1]["ts"] < changed["ts"] + EARLY_POST_WINDOW else None
+    t1 = rec1.get("logged_epoch", 0.0)
+    if abs(changed["ts"] - t1) > EARLY_POST_WINDOW:
+        return None
+    rec2 = recs[2] if len(recs) > 2 else None
+    if rec2 is not None and rec2.get("logged_epoch", 0.0) <= changed["ts"] + EARLY_POST_WINDOW:
+        return None
+    return "next"
+
+
+def _resolve_flat_then_next(name, rec0, rec1, start, changed, post, res):
+    """rec0 sat flat for a full zero-confirm window and the move belongs to rec1
+    (see _late_move_owner): resolve rec0 as a zero (badge tiebreaker) and start
+    rec1 from the flat value, anchored at the last flat reading."""
+    last_flat = [o for o in post if o["ts"] < changed["ts"]][-1]
+    _apply_zero(rec0, name, hint_of(rec0), start, res)
+    res.chain_updates[name] = {"end": start, "ts": last_flat["ts"]}
+    res.rebaselines[(rec1["session_id"], rec1["name"])] = start
+    res.notes.append(
+        f"{rec0['session_id']} / {name}: flat for {int(last_flat['ts'] - rec0.get('logged_epoch', 0.0))}s "
+        f"after logging, then RP moved at the next match's end - that move is "
+        f"{rec1['session_id']}'s result, not this one's.")
 
 
 def _resolve_changed(name, rec0, rec1, recs, start, changed, post, res, loss_floor):

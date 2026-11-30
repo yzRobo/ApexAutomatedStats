@@ -463,6 +463,66 @@ def test_replay_untracked_quick_game_not_folded_into_next():
     assert out["g20"] == {"starting_rp": 9835, "ending_rp": 9787, "rp_change": -48, "ranked": True}
 
 
+# --------------------------------------------------------------------------- #
+# real-ledger replay (stream PC, 2026-11-29): presence stuck "inMatch" all night,
+# a genuine 0, and the next game's result posting before its log.
+# --------------------------------------------------------------------------- #
+def _in_match(observations, from_ts):
+    """Mark readings at/after from_ts as in-match (ALS presence stuck on)."""
+    return [dict(o, in_game=(o["ts"] >= from_ts)) for o in observations]
+
+
+def test_replay_genuine_zero_while_presence_stuck_in_match():
+    # yzRobo, t=0 is 21:06:18 ET (#7 logged). RP sat flat at 10764 for 633s (in-game
+    # guard blocked the zero-confirm), then the #9 game's -32 posted at t=633, 17s
+    # BEFORE #9 was logged. The old resolver gave -32 to #7 and blanked #9 + #17.
+    steps = [(633, 10732), (871, 10684), (1150, 10651)]
+    o = _in_match(_ledger(10764, steps, -960, 1300), -880)
+    logs = [("g7", 0), ("g9", 650), ("g17", 852), ("g12", 1144)]
+    out = _replay("yzRobo", o, logs, 1300)
+    assert out["g7"] == {"starting_rp": 10764, "ending_rp": 10764, "rp_change": 0, "ranked": True}
+    assert out["g9"] == {"starting_rp": 10764, "ending_rp": 10732, "rp_change": -32, "ranked": True}
+    assert out["g17"] == {"starting_rp": 10732, "ending_rp": 10684, "rp_change": -48, "ranked": True}
+    assert out["g12"] == {"starting_rp": 10684, "ending_rp": 10651, "rp_change": -33, "ranked": True}
+
+
+def test_replay_squadmate_same_night_unchanged():
+    # HeckaTrix in the same four games: each result posted 4-8s after its log.
+    steps = [(4, 5957), (641, 5943), (879, 5905), (1158, 5877)]
+    o = _in_match(_ledger(5961, steps, -960, 1300), -880)
+    logs = [("g7", 0), ("g9", 650), ("g17", 852), ("g12", 1144)]
+    out = _replay("HeckaTrix", o, logs, 1300)
+    assert [out[k]["rp_change"] for k in ("g7", "g9", "g17", "g12")] == [-4, -14, -38, -28]
+
+
+def test_late_move_waits_for_next_log_then_falls_back():
+    # Flat for 600s while in-match, then a move with no next match logged: hold for
+    # the early-post window, then (still nothing logged) it's rec0's slow result.
+    pending = [rec("A", "yzRobo", 800, 1000, hint=True)]
+    base = [obs(900, 800, in_game=True)] + [obs(1000 + i * 30, 800, in_game=True) for i in range(21)]
+    moved = base + [obs(1630, 770, in_game=True)]
+    res = resolve_rp(pending, {"yzRobo": moved}, now=1630, **DEFAULTS)
+    assert res.patches == [] and res.resolved == []          # held
+    later = moved + [obs(1660, 770, in_game=True), obs(1730, 770, in_game=True)]
+    res = resolve_rp(pending, {"yzRobo": later}, now=1730, **DEFAULTS)
+    assert patch_for(res, "A", "yzRobo")["rp_change"] == -30
+
+
+def test_late_move_spanning_several_logged_games_stays_blank():
+    # Instant-requeuer frozen across three logged games, then one jump at the third's
+    # end: the two earlier games are not zeroed — the collapse rules blank them.
+    pending = [rec("A", "TCremer22", 8500, 1000, hint=True),
+               rec("B", "TCremer22", 8500, 1400, hint=True),
+               rec("C", "TCremer22", 8500, 1800, hint=True)]
+    o = ([obs(900, 8500, in_game=True)]
+         + [obs(1000 + i * 30, 8500, in_game=True) for i in range(27)]
+         + [obs(1790, 8440, in_game=True), obs(1830, 8440, in_game=True)])
+    res = resolve_rp(pending, {"TCremer22": o}, now=1830, **DEFAULTS)
+    assert patch_for(res, "A", "TCremer22") is None
+    assert patch_for(res, "B", "TCremer22") is None
+    assert ("A", "TCremer22") in res.resolved and ("B", "TCremer22") in res.resolved
+
+
 if __name__ == "__main__":
     import sys
     tests = [v for k, v in sorted(globals().items()) if k.startswith("test_")]

@@ -54,7 +54,7 @@ else:
     HERE = os.path.dirname(os.path.abspath(__file__))
 DEBUG_DIR = os.path.join(HERE, "debug")
 
-__version__ = "1.7.0"
+__version__ = "1.7.1"
 REPO = "yzRobo/ApexAutomatedStats"  # for the in-app update check
 
 
