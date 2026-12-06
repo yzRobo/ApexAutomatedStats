@@ -9,9 +9,16 @@
 # config.json and .env are NOT bundled - build_release.bat copies editable copies
 # next to the exe (the scripts resolve them from the exe folder when frozen).
 
+import os
+
 from PyInstaller.utils.hooks import collect_all
 
 datas, binaries, hiddenimports = [], [], []
+
+# App logo (the same file the web dashboard uses) - brand.py draws the UI header
+# and window icon from it. app.ico (made by `python brand.py`) is the exe icon.
+datas += [(os.path.join(SPECPATH, "assets", "ApexLogo.png"), "assets")]
+APP_ICON = os.path.join(SPECPATH, "assets", "app.ico")
 
 # Packages with data files (OCR models / configs) and/or native extensions that
 # PyInstaller won't pull in fully on its own.
@@ -89,6 +96,7 @@ exe_cli = EXE(
     pyz_cli, a_cli.scripts, [],
     exclude_binaries=True,
     name="ApexTracker",
+    icon=APP_ICON,
     debug=False, bootloader_ignore_signals=False, strip=False, upx=False,
     console=True, disable_windowed_traceback=False, argv_emulation=False,
     target_arch=None, codesign_identity=None, entitlements_file=None,
@@ -98,6 +106,7 @@ exe_gui = EXE(
     pyz_gui, a_gui.scripts, [],
     exclude_binaries=True,
     name="ApexTrackerUI",
+    icon=APP_ICON,
     debug=False, bootloader_ignore_signals=False, strip=False, upx=False,
     console=False, disable_windowed_traceback=False, argv_emulation=False,
     target_arch=None, codesign_identity=None, entitlements_file=None,
