@@ -824,12 +824,12 @@ class App:
             self._shown.pop(w, None)
             w.destroy()
 
-    def _fill_squad(self, players, watching):
+    def _fill_squad(self, players, watching, rp_state=None):
         """Squad table. Same roster as last time -> update the cells in place (a
         rank poll only changes numbers); otherwise rebuild the rows."""
         f = self.f
         sig = tuple((p.get("name"), p.get("tier"), p.get("div"), p.get("rp"),
-                     p.get("session_delta")) for p in players) + (watching,)
+                     p.get("session_delta")) for p in players) + (watching, rp_state)
         if self._sigs.get("squad") == sig:
             return
         self._sigs["squad"] = sig
@@ -847,8 +847,15 @@ class App:
         self._label(g, "Squad", f.title).grid(row=0, column=0, columnspan=2, sticky="w",
                                               pady=(0, 6))
         if not players:
-            self._label(g, "Start tracking to see everyone's rank and RP." if not watching
-                        else "Loading ranks from ALS…", f.body, MUTED).grid(
+            if not watching:
+                msg = "Start tracking to see everyone's rank and RP."
+            elif rp_state == "off":
+                msg = "Ranks and RP need an ALS API key: Settings, Connections."
+            elif rp_state == "failing":
+                msg = "Can't reach ALS right now. Ranks show once it answers."
+            else:
+                msg = "Loading ranks from ALS…"
+            self._label(g, msg, f.body, MUTED).grid(
                 row=1, column=0, columnspan=4, sticky="w", pady=(0, 2))
             return
         for c, head in ((2, "RP"), (3, "SESSION")):
@@ -1309,16 +1316,19 @@ class App:
         mine = next((p for p in prs if owner and p.get("name") == owner), None)
         text, color = _delta(mine.get("session_delta") if mine else None)
         self._set(val, text=text, fg=TEXT if color == FAINT else color)
+        rp_state = (s.get("rp_state") or (None, None))[0]
         if mine:
             you_sub = owner
         elif not watching:
             you_sub = "not running"
+        elif rp_state in ("off", "failing"):
+            you_sub = "RP tracking off"
         else:
-            you_sub = "waiting for ALS" if owner else "set your name in All settings"
+            you_sub = "waiting for ALS" if owner else "name not set"
         self._set(sub, text=you_sub)
 
         # Squad + last game (rebuilt only when their data changes).
-        self._fill_squad(prs, watching)
+        self._fill_squad(prs, watching, rp_state if watching else None)
         notes = []
         untracked = s.get("rp_untracked") or []
         if untracked:
