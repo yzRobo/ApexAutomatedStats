@@ -628,6 +628,152 @@ def test_rp_state_off_without_tracker():
         at._RANK_TRACKER = real
 
 
+# --------------------------------------------------------------------------- #
+# fast re-queue: CHAMPIONS banner placement + logging the last full read when the
+# summary leaves before the confirming frame (2026-12-06, v1.7.2)
+# --------------------------------------------------------------------------- #
+def test_champions_banner_gives_placement_on_real_frames():
+    # Two wins that never logged: the saved last frames read #1 from the banner.
+    for name in ("unlogged_20261206_022225.jpg", "unlogged_20261127_233555.jpg"):
+        p = local("debug", "unlogged", name)
+        if not p:
+            print(f"    (skipped {name}: not present)")
+            continue
+        frame, eff, sc = read_frame(p)
+        m = at.extract_match(frame, eff, sc)
+        assert m["champion"] is True and m["squad_placed"] == 1, (name, m["squad_placed"])
+
+
+def test_eliminated_banner_is_not_champion():
+    p = local("samples", "live_eliminated.png")
+    if not p:
+        return
+    frame, eff, sc = read_frame(p)
+    m = at.extract_match(frame, eff, sc)
+    assert m["champion"] is False and m["squad_placed"] == 14
+
+
+def _late(stable, seen=None):
+    """Run _late_commit with no Supabase client and no RP tracker, CSV in a tempdir.
+    Returns (logged, debug lines, CSV text)."""
+    tmp = tempfile.mkdtemp()
+    path = os.path.join(tmp, "m.csv")
+    client, at._SUPABASE_CLIENT = at._SUPABASE_CLIENT, None
+    tracker, at._RANK_TRACKER = at._RANK_TRACKER, None
+    lines = []
+    try:
+        ok = at._late_commit(stable, path, set() if seen is None else seen,
+                             {"logged_this_run": 0}, lambda e: None, None, lines.append)
+        text = open(path, encoding="utf-8").read() if os.path.exists(path) else ""
+    finally:
+        at._SUPABASE_CLIENT, at._RANK_TRACKER = client, tracker
+        shutil.rmtree(tmp, ignore_errors=True)
+    return ok, lines, text
+
+
+def _reads(*matches):
+    """Feed reads on successive frames (ts 1, 2, ...) into one stability state."""
+    stable = {"fp": None, "ft": 0.0}
+    results = [_try(m, stable=stable, frame_ts=float(i))[0] for i, m in enumerate(matches, 1)]
+    return stable, results
+
+
+def test_late_commit_logs_read_when_players_held_across_frames():
+    # Frame 1: every player read, placement not yet. Frame 2: full read, then gone.
+    stable, results = _reads(_match(squad_placed=None, champion=False),
+                             _match(squad_placed=7, champion=False))
+    assert results == ["incomplete", "incomplete"]
+    ok, lines, text = _late(stable)
+    assert ok, lines
+    assert "logging its last full read" in lines[-1]
+    rows = [r for r in text.splitlines()[1:] if r]
+    assert len(rows) == 3 and all(",7,3," in r for r in rows)
+
+
+def test_late_commit_keeps_read_time():
+    stable, _ = _reads(_match(squad_placed=None, champion=False),
+                       _match(squad_placed=7, champion=False))
+    read_epoch = stable["late"]["match"]["read_epoch"]
+    time.sleep(1.1)
+    ok, _, text = _late(stable)
+    assert ok
+    stamp = text.splitlines()[1].split(",")[0]
+    assert at.datetime.fromisoformat(stamp).timestamp() == int(read_epoch)
+
+
+def test_late_commit_skipped_when_players_only_read_once():
+    stable, _ = _reads(_match(squad_placed=7, champion=False))
+    ok, lines, text = _late(stable)
+    assert not ok and text == "" and "never confirmed" in lines[-1]
+
+
+def test_late_commit_skipped_when_player_stats_changed():
+    m2 = _match(squad_placed=7, champion=False)
+    m2["players"][0]["damage"] = 350  # still rolling up between the frames
+    stable, _ = _reads(_match(squad_placed=None, champion=False), m2)
+    ok, lines, _ = _late(stable)
+    assert not ok and "never confirmed" in lines[-1]
+
+
+def test_late_commit_skipped_when_placement_differs_between_reads():
+    stable, _ = _reads(_match(squad_placed=7, champion=False),
+                       _match(squad_placed=8, champion=False))
+    ok, lines, _ = _late(stable)
+    assert not ok and "differed between reads" in lines[-1]
+
+
+def test_late_commit_skipped_when_kills_dont_add_up():
+    stable, _ = _reads(_match(squad_placed=None, total_squad_kills=5, champion=False),
+                       _match(squad_placed=7, total_squad_kills=5, champion=False))
+    ok, lines, _ = _late(stable)
+    assert not ok and "don't add up" in lines[-1]
+
+
+def test_late_commit_skipped_when_banner_disagrees():
+    for placed, champ in ((1, False), (7, True), (7, None)):
+        stable, _ = _reads(_match(squad_placed=None, champion=champ),
+                           _match(squad_placed=placed, champion=champ))
+        ok, lines, _ = _late(stable)
+        assert not ok and "doesn't match the banner" in lines[-1], (placed, champ)
+
+
+def test_late_commit_skipped_when_already_logged():
+    stable, _ = _reads(_match(squad_placed=None, champion=False),
+                       _match(squad_placed=7, champion=False))
+    ok, lines, _ = _late(stable, seen={stable["late"]["fp"]})
+    assert not ok and "already logged" in lines[-1]
+
+
+def test_late_commit_is_one_shot():
+    stable, _ = _reads(_match(squad_placed=None, champion=False),
+                       _match(squad_placed=7, champion=False))
+    assert _late(stable)[0]
+    assert _late(stable) == (False, [], "")
+
+
+def test_confirmed_read_still_logs_normally():
+    # Two identical full reads: the normal path logs on the second, nothing kept.
+    tmp = tempfile.mkdtemp()
+    client, at._SUPABASE_CLIENT = at._SUPABASE_CLIENT, None
+    tracker, at._RANK_TRACKER = at._RANK_TRACKER, None
+    real = at.extract_match
+    stable = {"fp": None, "ft": 0.0}
+    try:
+        out = []
+        for ts in (1.0, 2.0):
+            m = _match(squad_placed=1, champion=True)
+            at.extract_match = lambda frame, cfg, scale, m=m: m
+            out.append(at._try_log_match(None, {}, None, os.path.join(tmp, "m.csv"), set(),
+                                         {"logged_this_run": 0}, lambda e: None, None,
+                                         stable=stable, frame_ts=ts))
+        assert out == ["incomplete", "logged"]
+        assert "read_epoch" not in m  # normal path: stamped at log time, as before
+    finally:
+        at.extract_match = real
+        at._SUPABASE_CLIENT, at._RANK_TRACKER = client, tracker
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
 if __name__ == "__main__":
     import sys
     tests = [v for k, v in sorted(globals().items()) if k.startswith("test_")]

@@ -54,7 +54,7 @@ else:
     HERE = os.path.dirname(os.path.abspath(__file__))
 DEBUG_DIR = os.path.join(HERE, "debug")
 
-__version__ = "1.7.1"
+__version__ = "1.7.2"
 REPO = "yzRobo/ApexAutomatedStats"  # for the in-app update check
 
 
@@ -1224,6 +1224,16 @@ def banner_text_present(frame, cfg, scale):
     return any(k in text for k in d.get("match_texts", ["CHAMPION", "ELIMINAT", "SQUAD", "SUMMAR"]))
 
 
+def banner_says_champion(frame, cfg, scale):
+    """True when the summary banner reads CHAMPIONS (the squad won), False when it
+    reads something else, None when it can't be read at all."""
+    try:
+        text = ocr_detect(crop(frame, scale(cfg["detect"]["banner"]))).upper().replace(" ", "")
+    except Exception:
+        return None
+    return "CHAMPION" in text if text else None
+
+
 def is_summary_screen(frame, cfg, scale):
     """Full check (color gate + OCR confirm). Used by calibrate / batch."""
     return banner_color_present(frame, cfg, scale) and banner_text_present(frame, cfg, scale)
@@ -1299,11 +1309,19 @@ def extract_match(frame, cfg, scale):
     if total_kills is None and players and all(p["kills"] is not None for p in players):
         total_kills = sum(p["kills"] for p in players)
 
+    # A win's gold '#1' often won't OCR on the first frames, and a squad that re-queues
+    # fast leaves the summary up for ~10 s, so a win could leave unlogged (2026-12-06).
+    # The CHAMPIONS banner means #1 and nothing else, so it settles the placement.
+    champion = banner_says_champion(frame, cfg, scale)
+    if champion:
+        squad_placed = 1
+
     return {
         "session_id": session_id,
         "squad_placed": squad_placed,
         "total_squad_kills": total_kills,
         "players": players,
+        "champion": champion,
     }
 
 
@@ -1513,7 +1531,9 @@ def append_match(path, match):
     # offset, a naive datetime.now() gets stored AS-IF it were UTC, so two squadmates
     # in different timezones logged the same match an hour apart. The CSV now shows
     # local time with its offset (e.g. ...-04:00), which is unambiguous too.
-    ts = datetime.now().astimezone().isoformat(timespec="seconds")
+    # A read logged after the summary left (_late_commit) keeps the time it was read.
+    ts = (datetime.fromtimestamp(match["read_epoch"]) if match.get("read_epoch")
+          else datetime.now()).astimezone().isoformat(timespec="seconds")
     # Only attach `ranked` when detection actually ran (True/False). Left None when
     # the default-off feature is disabled, so the key is omitted from the Supabase
     # insert entirely — a project that hasn't run supabase_migration_ranked.sql
@@ -1942,6 +1962,18 @@ def _try_log_match(frame, cfg_eff, scale, path, seen, status, emit, log_cb,
     # Before the completeness check and the fingerprint, so a blank middle name can
     # still log and both confirming reads carry the same name.
     owner_from = _apply_owner_fallback(match, cfg_eff, status.get("owner"))
+    # Track the players' stats on their own, even on a read still missing placement,
+    # so a summary that leaves before a full confirming read can still be logged when
+    # every player's numbers were seen to hold still across two frames (_late_commit).
+    players_held = False
+    if stable is not None and all(
+            p["name"] and all(p[k] is not None for k in ("kills", "assists", "knocks", "damage"))
+            for p in match["players"]):
+        pfp = stat_fingerprint(match["players"])
+        if pfp != stable.get("pfp"):
+            stable["pfp"], stable["pft"] = pfp, (frame_ts if frame_ts is not None else 0.0)
+        else:
+            players_held = frame_ts is not None and frame_ts > stable.get("pft", 0.0)
     # Wait until every player is named, every stat field read, AND placement has
     # rendered, so we never log a half-drawn screen. Names + placement alone is
     # not enough: a card whose K/A/Kn or damage row failed OCR returns None for
@@ -1996,9 +2028,70 @@ def _try_log_match(frame, cfg_eff, scale, path, seen, status, emit, log_cb,
         if not confirmed:
             stable["fp"] = fp
             stable["ft"] = frame_ts if frame_ts is not None else 0.0
+            # Every full read's placement + total, and the latest full read itself, in
+            # case the summary leaves before the next frame confirms it (_late_commit).
+            stable.setdefault("tails", set()).add(
+                (match["squad_placed"], match["total_squad_kills"]))
+            match["read_epoch"] = time.time()
+            stable["late"] = {"match": match, "fp": fp, "sk": sk, "ranked": ranked,
+                              "owner_from": owner_from, "cfg": cfg_eff,
+                              "players_held": players_held}
             status["read_reason"] = "waiting for a newer frame to confirm the read"
             return "incomplete"
 
+    return _commit_match(match, fp, sk, cfg_eff, path, seen, status, emit, log_cb,
+                         ranked, owner_from)
+
+
+def _reset_stable(stable):
+    """Forget everything the stability gate kept about the current summary."""
+    stable.clear()
+    stable.update({"fp": None, "ft": 0.0})
+
+
+def _late_commit(stable, path, seen, status, emit, log_cb, dbg):
+    """The summary left the screen unlogged: log its last full read if it is safe to.
+
+    A squad that re-queues straight away takes the summary down after ~10 s, before
+    the stability gate's confirming frame (2026-12-06: a win read in full once, then
+    gone). The gate exists because stats roll up as the screen appears, so this only
+    trusts a read whose player stats (names, K/A/Kn, damage, revives, respawns) were
+    seen unchanged on two frames. Placement and total kills were read once, so they
+    must agree with every other full read of this summary, the kills must add up to
+    the total, and #1 must match the CHAMPIONS banner. Anything else stays unlogged.
+    One-shot: the kept read is dropped whether or not it is logged."""
+    late = stable.pop("late", None)
+    tails = stable.pop("tails", set())
+    if late is None:
+        return False
+    m = late["match"]
+    why = None
+    if not late["players_held"]:
+        why = "player stats were never confirmed on a second frame"
+    elif len(tails) != 1:
+        why = "placement / total kills differed between reads " + ", ".join(sorted(map(str, tails)))
+    elif m["total_squad_kills"] != sum(p["kills"] for p in m["players"]):
+        why = (f"players' kills ({sum(p['kills'] for p in m['players'])}) don't add up to "
+               f"the squad total ({m['total_squad_kills']})")
+    elif m.get("champion") is None or (m["squad_placed"] == 1) != m["champion"]:
+        why = f"placement #{m['squad_placed']} doesn't match the banner"
+    elif late["fp"] in seen or (late["sk"] and late["sk"] in seen):
+        why = "already logged"
+    if why:
+        dbg(f"  last read not logged after the summary left: {why}")
+        return False
+    dbg(f"  summary left before a confirming frame; logging its last full read "
+        f"(player stats held across frames, #{m['squad_placed']}, "
+        f"{m['total_squad_kills']} kills)")
+    _commit_match(m, late["fp"], late["sk"], late["cfg"], path, seen, status, emit,
+                  log_cb, late["ranked"], late["owner_from"])
+    return True
+
+
+def _commit_match(match, fp, sk, cfg_eff, path, seen, status, emit, log_cb, ranked,
+                  owner_from):
+    """Log one accepted read: RP baseline, legends, maps, CSV + Supabase, the RP
+    queue. Shared by the confirmed path and the summary-left path (_late_commit)."""
     status["read_reason"] = None
     match["ranked"] = ranked
     # v2 (RP_TRACKING_V2_SPEC §4.2): collect RP evidence for EVERY logged match,
@@ -2072,7 +2165,7 @@ def _try_log_match(frame, cfg_eff, scale, path, seen, status, emit, log_cb,
     if sk:
         seen.add(sk)
     status["logged_this_run"] += 1
-    status["last_logged_epoch"] = time.time()
+    status["last_logged_epoch"] = match.get("read_epoch") or time.time()
     # Every roster player in the match without an RP baseline means this match will
     # get no RP at all - say so next to it rather than leave a silent blank.
     rostered = [p for p in match["players"] if p["name"] in known]
@@ -2357,7 +2450,9 @@ def _enqueue_rp_pending(match, csv_path_str):
     baseline (None — e.g. ALS hadn't resolved them yet) are skipped, same as
     before, but the sweep keeps the rest indefinitely instead of a 300 s window.
     """
-    now = time.time()
+    # The read's time for a late-committed read: the resolver places RP posts
+    # relative to when the summary was on screen (EARLY_POST_WINDOW).
+    now = match.get("read_epoch") or time.time()
     match_fp = _match_fp(match["squad_placed"], match["total_squad_kills"], match["players"])
     new_records = [{
         "session_id": match["session_id"],
@@ -3005,13 +3100,19 @@ def run_watch(cfg, forced_res=None, stop_event=None, status_cb=None, log_cb=None
                     # seconds. A brief 1-frame colour flicker on the same summary must not
                     # reset summary_handled, or the match gets read and logged twice.
                     if time.time() - absent_since >= 3.0:
+                        if _late_commit(stable, path, seen, status, emit, log_cb, dbg):
+                            episode.read(None, "logged")
+                            match_ranked = False  # latch consumed, as on a normal log
+                            ranked_confirm = 0
+                            last_ranked_check = 0.0
+                            status["match_ranked"] = False
                         episode.end("summary left the screen")
                         if banner_logged:
                             dbg("banner gone; re-armed for next summary")
                         summary_handled = False
                         banner_since = None
                         banner_logged = False
-                        stable["fp"] = None  # fresh stability tracking next summary
+                        _reset_stable(stable)  # fresh stability tracking next summary
                     # We're off the summary (gameplay/lobby) — the only time the rank
                     # badge is on screen. Throttle-check it and latch on two consecutive
                     # hits. Reuses this already-grabbed frame, so it adds no capture.
@@ -3053,7 +3154,7 @@ def run_watch(cfg, forced_res=None, stop_event=None, status_cb=None, log_cb=None
                 episode.read(frame, result)
                 if result != "incomplete":
                     summary_handled = True  # this summary instance is now processed
-                    stable["fp"] = None     # done with this summary; reset stability
+                    _reset_stable(stable)   # done with this summary; reset stability
                     # Latch consumed for this match — reset for the next one. (Can't
                     # reset in the banner-absent branch above: that runs every gameplay
                     # frame and would wipe the detection before the summary is read.)
@@ -3211,6 +3312,13 @@ def _watch_on_demand(cfg, forced, path, seen, poll, settle_seconds, hb_secs,
                                 dbg("ranked badge confirmed; match flagged RANKED")
                         else:
                             ranked_confirm = 0
+                    if _late_commit(stable, path, seen, status, emit, log_cb, dbg):
+                        episode.read(None, "logged")
+                        match_ranked = False  # latch consumed, as on a normal log
+                        ranked_confirm = 0
+                        last_ranked_check = 0.0
+                        status["match_ranked"] = False
+                    _reset_stable(stable)
                     episode.end("summary left the screen")
                     # No end screen - drop the session immediately. This is the clean,
                     # zero-capture gameplay window where the game runs stutter-free.
@@ -3252,7 +3360,7 @@ def _watch_on_demand(cfg, forced, path, seen, poll, settle_seconds, hb_secs,
                         + (f" (now {status['logged_this_run']} logged this run)"
                            if result == "logged" else ""))
                     if result != "incomplete":
-                        stable["fp"] = None     # done with this summary; reset stability
+                        _reset_stable(stable)   # done with this summary; reset stability
                         # Latch consumed for this match; reset for the next one.
                         match_ranked = False
                         ranked_confirm = 0
